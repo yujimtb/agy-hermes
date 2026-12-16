@@ -174,3 +174,73 @@ func TestBatchRoundTripAndSilentCompaction(t *testing.T) {
 		t.Fatalf("timed out waiting for held MCP batch HTTP response")
 	}
 }
+
+func TestPerStepUsageDeltaNoDoubleCount(t *testing.T) {
+	bridge := newMCPBridge("tok", true)
+	eng := newEngine(EngineConfig{ContextClamp: 240000, BatchEnable: true}, bridge)
+	rt := &AgyRuntime{
+		bridge:          bridge,
+		channels:        map[string]*SessionChannel{},
+		observedCtxSize: 1048576,
+	}
+	ch := &SessionChannel{SID: "s-usage", Events: make(chan ACPEvent, 32), ModelID: "gemini-4-neon-low"}
+	ch.turnActive.Store(true)
+	rt.channels["s-usage"] = ch
+	conv := &Conversation{Key: "sid:u", Chan: ch, LastUsed: time.Now()}
+
+	sendUsage := func(used, in, out, cache, thought int) {
+		ch.Events <- ACPEvent{Kind: "update", Update: map[string]any{
+			"sessionId": "s-usage",
+			"update": map[string]any{
+				"sessionUpdate": "usage_update",
+				"used":          float64(used),
+				"size":          1048576.0,
+				"_meta": map[string]any{
+					"antigravity": map[string]any{
+						"turnUsage": map[string]any{
+							"inputTokens":      float64(in),
+							"outputTokens":     float64(out),
+							"cachedReadTokens": float64(cache),
+							"thoughtTokens":    float64(thought),
+						},
+					},
+				},
+			},
+		}}
+	}
+
+	// Step 1: 48,000 input (40,000 cached), 500 output -> used = 48,500
+	sendUsage(48500, 48000, 500, 40000, 200)
+	ch.Events <- ACPEvent{Kind: "end", EndMsg: map[string]any{"result": map[string]any{"stopReason": "end_turn"}}}
+	r1, err := eng.collectTurn(context.Background(), rt, conv, nil, "gemini-4-neon", nil)
+	if err != nil {
+		t.Fatalf("step 1: %v", err)
+	}
+	if r1.Usage.PromptTokens != 48000 || r1.Usage.CompletionTokens != 500 || r1.Usage.CachedTokens != 40000 || r1.Usage.ReasoningTokens != 200 {
+		t.Fatalf("step 1 usage mismatch: %+v", r1.Usage)
+	}
+
+	// Step 2 inside the SAME agy turn: agy reports CUMULATIVE turnUsage (98,000 in, 900 out, 85,000 cached, 350 thought),
+	// while current context occupancy `used` is 50,400. Delta must be 50,000 in / 400 out / 45,000 cached / 150 thought!
+	sendUsage(50400, 98000, 900, 85000, 350)
+	ch.Events <- ACPEvent{Kind: "end", EndMsg: map[string]any{"result": map[string]any{"stopReason": "end_turn"}}}
+	r2, err := eng.collectTurn(context.Background(), rt, conv, nil, "gemini-4-neon", nil)
+	if err != nil {
+		t.Fatalf("step 2: %v", err)
+	}
+	if r2.Usage.PromptTokens != 50000 || r2.Usage.CompletionTokens != 400 || r2.Usage.CachedTokens != 45000 || r2.Usage.ReasoningTokens != 150 {
+		t.Fatalf("step 2 delta mismatch (must NOT report cumulative 98k): %+v", r2.Usage)
+	}
+
+	// Step 3: simulate agy running 2 internal steps (e.g. denied tool retry) so delta input (104k) > used (52k).
+	// PromptTokens must be clamped to <= used so Hermes never triggers false compaction!
+	sendUsage(52500, 202000, 1400, 175000, 500)
+	ch.Events <- ACPEvent{Kind: "end", EndMsg: map[string]any{"result": map[string]any{"stopReason": "end_turn"}}}
+	r3, err := eng.collectTurn(context.Background(), rt, conv, nil, "gemini-4-neon", nil)
+	if err != nil {
+		t.Fatalf("step 3: %v", err)
+	}
+	if r3.Usage.PromptTokens > 52500 || r3.Usage.CachedTokens > r3.Usage.PromptTokens {
+		t.Fatalf("step 3 retry clamp failed: %+v", r3.Usage)
+	}
+}

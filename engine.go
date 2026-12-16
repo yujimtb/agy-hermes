@@ -90,6 +90,13 @@ type normEntry struct {
 	CallIDs   string
 }
 
+type rawTurnUsage struct {
+	Input      int
+	Output     int
+	CachedRead int
+	Thought    int
+}
+
 type Conversation struct {
 	Key             string
 	Strict          bool
@@ -100,6 +107,7 @@ type Conversation struct {
 	LastUsed        time.Time
 	LastPromptAt    time.Time
 	LastUsedTokens  int
+	TurnBase        rawTurnUsage // cumulative agy turnUsage snapshot from previous Hermes step
 	Broken          bool
 	SilentCompacted bool
 	mu              sync.Mutex
@@ -618,6 +626,7 @@ func (e *Engine) startTurn(
 				log.Printf("agy-hermes: inter-turn gap %.0fs (>60s prompt cache TTL) on %s", time.Since(conv.LastPromptAt).Seconds(), key)
 			}
 			conv.LastPromptAt = time.Now()
+			conv.TurnBase = rawTurnUsage{}
 			blocks := userBlocks(rest, rt.SupportsImageInput(), e.extraBatchHint(missingTools))
 			if err := rt.Prompt(conv.Chan, blocks); err != nil {
 				conv.mu.Unlock()
@@ -743,6 +752,9 @@ func (e *Engine) collectTurn(
 	var textBuf, reasonBuf strings.Builder
 	var heldCalls []*HeldCall
 	var usage TurnUsage
+	var latestRaw rawTurnUsage
+	sawRaw := false
+	latestUsed := 0
 	stopReason := "end_turn"
 	prevUsed := conv.LastUsedTokens
 
@@ -795,23 +807,21 @@ loop:
 							e.lowerCeiling((prevUsed*90)/100, fmt.Sprintf("detected silent agy compaction (%d -> %d)", prevUsed, used))
 						}
 						prevUsed = used
+						latestUsed = used
 						conv.LastUsedTokens = used
-						usage.PromptTokens = used
 					}
 					if meta, ok := upd["_meta"].(map[string]any); ok {
 						if ag, ok := meta["antigravity"].(map[string]any); ok {
 							if tu, ok := ag["turnUsage"].(map[string]any); ok {
-								inTok := int(asFloat(tu["inputTokens"]))
-								outTok := int(asFloat(tu["outputTokens"]))
-								cacheTok := int(asFloat(tu["cachedReadTokens"]))
-								thoughtTok := int(asFloat(tu["thoughtTokens"]))
-								if inTok > usage.PromptTokens {
-									usage.PromptTokens = inTok
+								// agy's turnUsage is CUMULATIVE across all steps in one session/prompt turn.
+								// Record latest cumulative values here; compute per-step delta once turn settles.
+								latestRaw = rawTurnUsage{
+									Input:      int(asFloat(tu["inputTokens"])),
+									Output:     int(asFloat(tu["outputTokens"])),
+									CachedRead: int(asFloat(tu["cachedReadTokens"])),
+									Thought:    int(asFloat(tu["thoughtTokens"])),
 								}
-								usage.CompletionTokens = outTok
-								usage.CachedTokens = cacheTok
-								usage.ReasoningTokens = thoughtTok
-								usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+								sawRaw = true
 							}
 						}
 					}
@@ -895,8 +905,38 @@ loop:
 			finishReason = "content_filter"
 		}
 	}
-	if usage.TotalTokens == 0 {
+	// Convert agy's cumulative turnUsage into exact per-step OpenAI usage so Hermes
+	// neither double-counts tokens across tool steps nor inflates its compaction anchor.
+	if sawRaw {
+		base := conv.TurnBase
+		if latestRaw.Input < base.Input || latestRaw.Output < base.Output {
+			base = rawTurnUsage{}
+		}
+		usage.PromptTokens = max(0, latestRaw.Input-base.Input)
+		usage.CompletionTokens = max(0, latestRaw.Output-base.Output)
+		usage.CachedTokens = max(0, latestRaw.CachedRead-base.CachedRead)
+		usage.ReasoningTokens = max(0, latestRaw.Thought-base.Thought)
+		conv.TurnBase = latestRaw
+		// If agy executed >1 internal step (e.g. denied tool retry) before yielding,
+		// clamp prompt_tokens to actual single-step context occupancy (`used`) so
+		// Hermes's ContextCompressor anchor never overshoots reality.
+		if latestUsed > 0 && usage.PromptTokens > latestUsed {
+			capped := latestUsed - usage.CompletionTokens
+			if capped <= 0 {
+				capped = latestUsed
+			}
+			usage.PromptTokens = capped
+		}
+		if usage.PromptTokens == 0 && latestUsed > 0 {
+			usage.PromptTokens = latestUsed
+		}
+		if usage.CachedTokens > usage.PromptTokens {
+			usage.CachedTokens = usage.PromptTokens
+		}
 		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+	} else if latestUsed > 0 {
+		usage.PromptTokens = latestUsed
+		usage.TotalTokens = latestUsed
 	}
 
 	modelOut := reqModel
