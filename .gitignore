@@ -1,0 +1,6 @@
+agy-hermes
+agy-hermes.exe
+__pycache__/
+*.py[cod]
+*.log
+.DS_Store

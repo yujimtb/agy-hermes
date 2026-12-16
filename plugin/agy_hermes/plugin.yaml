@@ -1,0 +1,14 @@
+name: agy-hermes
+manifest_version: 2
+version: 0.1.0
+kind: model-provider
+description: "Run Hermes on Google Antigravity (agy acp) via a single zero-dep Go daemon: Hermes tools over HTTP Parked-MCP with batching, ephemeral isolation, and live context clamping."
+author: "Local"
+platforms:
+  - windows
+  - linux
+  - macos
+requires_hermes: ">=0.21.0"
+external_dependencies:
+  - command: agy
+capabilities: []
