@@ -37,7 +37,6 @@ func runDoctor() error {
 		auth = "oauth"
 	}
 	eng := newEngine(EngineConfig{
-		StateDir:     "",
 		Auth:         auth,
 		MCPURL:       fmt.Sprintf("http://127.0.0.1:%d/mcp", port),
 		MCPToken:     token,

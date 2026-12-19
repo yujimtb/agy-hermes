@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,14 +37,14 @@ type mcpAnswer struct {
 // HeldCall represents one parked MCP tools/call waiting for Hermes to execute
 // its SubCall(s) and return role:"tool" results.
 type HeldCall struct {
-	SessionID  string
-	MCPName    string
-	IsBatch    bool
-	SubCalls   []SubCall
-	answerCh   chan mcpAnswer
-	cancelCh   chan struct{}
-	once       sync.Once
-	cancelled  atomic.Bool
+	SessionID string
+	MCPName   string
+	IsBatch   bool
+	SubCalls  []SubCall
+	answerCh  chan mcpAnswer
+	cancelCh  chan struct{}
+	once      sync.Once
+	cancelled atomic.Bool
 }
 
 func newHeldCall(sessionID, mcpName string, isBatch bool, subs []SubCall) *HeldCall {
@@ -59,8 +60,8 @@ func newHeldCall(sessionID, mcpName string, isBatch bool, subs []SubCall) *HeldC
 
 func (h *HeldCall) Answer(text string, isError bool) bool {
 	if len(text) > maxMCPOutputBytes {
-		dropped := len(text) - maxMCPOutputBytes
-		text = text[:maxMCPOutputBytes] + fmt.Sprintf("\n\n[agy-hermes: truncated %d bytes to stay inline]", dropped)
+		// resolveHeld preflights all payloads before dispatch. Never send broken JSON.
+		text, isError = "agy-hermes: tool result exceeds inline budget", true
 	}
 	sent := false
 	h.once.Do(func() {
@@ -145,7 +146,7 @@ func sanitizeSchema(raw map[string]any) map[string]any {
 func batchToolSpec() MCPToolSpec {
 	return MCPToolSpec{
 		Name: batchToolName,
-		Description: "Execute 2 or more independent Hermes tool calls in one batched step. " +
+		Description: "Execute independent Hermes calls in a batch, or a single additional tool not listed directly. " +
 			"Each item in 'calls' must specify 'tool' (exact Hermes tool name) and 'arguments' (JSON object matching that tool's parameters). " +
 			"Use this whenever you need multiple reads, searches, or independent tool calls at once.",
 		InputSchema: map[string]any{
@@ -174,12 +175,11 @@ type MCPBridge struct {
 	token       string
 	batchEnable bool
 
-	mu         sync.RWMutex
-	eagerSet   map[string]bool
-	offered    map[string]MCPToolSpec
-	listCount  int
-	listCh     chan struct{} // closed on first tools/list
-	listOnce   sync.Once
+	mu        sync.RWMutex
+	offered   map[string]MCPToolSpec
+	listCount int
+	listCh    chan struct{} // closed on first tools/list
+	listOnce  sync.Once
 
 	// onCall validates & routes an incoming tools/call to the active SessionChannel.
 	// Returning an error rejects the call immediately without parking.
@@ -190,30 +190,15 @@ func newMCPBridge(token string, batchEnable bool) *MCPBridge {
 	return &MCPBridge{
 		token:       token,
 		batchEnable: batchEnable,
-		eagerSet:    map[string]bool{},
 		offered:     map[string]MCPToolSpec{},
 		listCh:      make(chan struct{}),
-	}
-}
-
-func (b *MCPBridge) SetEager(names []string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.eagerSet = make(map[string]bool, len(names)+1)
-	for _, n := range names {
-		b.eagerSet[n] = true
-	}
-	if b.batchEnable {
-		b.eagerSet[batchToolName] = true
 	}
 }
 
 func (b *MCPBridge) Offer(specs map[string]MCPToolSpec) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for k, v := range specs {
-		b.offered[k] = v
-	}
+	b.offered = specs
 }
 
 func (b *MCPBridge) ResetListWait() {
@@ -233,14 +218,13 @@ func (b *MCPBridge) listTools() []MCPToolSpec {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	out := make([]MCPToolSpec, 0, len(b.offered)+1)
-	if b.batchEnable && b.eagerSet[batchToolName] {
+	if b.batchEnable {
 		out = append(out, batchToolSpec())
 	}
-	for name, spec := range b.offered {
-		if b.eagerSet[name] {
-			out = append(out, spec)
-		}
+	for _, spec := range b.offered {
+		out = append(out, spec)
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
 

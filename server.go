@@ -76,7 +76,6 @@ func runServe() error {
 
 	bridge := newMCPBridge(token, batchEnable)
 	eng := newEngine(EngineConfig{
-		StateDir:       stateDir,
 		Auth:           auth,
 		MCPURL:         fmt.Sprintf("http://127.0.0.1:%d/mcp", port),
 		MCPToken:       token,

@@ -43,10 +43,10 @@ const leanAgentBody = "You are the language model behind Hermes, an agent harnes
 
 // ACPEvent is delivered to a SessionChannel's event queue during a turn.
 type ACPEvent struct {
-	Kind   string          // "update", "call", "end"
-	Update map[string]any  // for Kind == "update"
-	Call   *HeldCall       // for Kind == "call"
-	EndMsg map[string]any  // for Kind == "end"
+	Kind   string         // "update", "call", "end"
+	Update map[string]any // for Kind == "update"
+	Call   *HeldCall      // for Kind == "call"
+	EndMsg map[string]any // for Kind == "end"
 }
 
 type SessionChannel struct {
@@ -63,14 +63,14 @@ type ModelInfo struct {
 }
 
 type AgyConfig struct {
-	Auth            string // "oauth" or "api-key"
-	AgyPath         string
-	MCPURL          string
-	MCPToken        string
-	EagerTools      []string
-	IOWarnMBPerMin  int64
-	DisableAutoUpd  bool
-	WireLogPath     string
+	Auth           string // "oauth" or "api-key"
+	AgyPath        string
+	MCPURL         string
+	MCPToken       string
+	EagerTools     map[string]MCPToolSpec
+	IOWarnMBPerMin int64
+	DisableAutoUpd bool
+	WireLogPath    string
 }
 
 type AgyRuntime struct {
@@ -246,7 +246,6 @@ func (rt *AgyRuntime) start() error {
 		return err
 	}
 
-	rt.bridge.SetEager(rt.cfg.EagerTools)
 	rt.bridge.ResetListWait()
 
 	log.Printf("agy-hermes: starting %s %s", agyBin, strings.Join(args, " "))
@@ -357,7 +356,7 @@ func (rt *AgyRuntime) writeMCPConfig() error {
 		return err
 	}
 	eagerMap := make(map[string]any, len(rt.cfg.EagerTools)+1)
-	for _, name := range rt.cfg.EagerTools {
+	for name := range rt.cfg.EagerTools {
 		eagerMap[name] = map[string]any{"eager": true}
 	}
 	if rt.bridge.batchEnable {
@@ -901,7 +900,19 @@ func (rt *AgyRuntime) SelectModel(ctx context.Context, ch *SessionChannel, model
 	return nil
 }
 
+// agy 1.6.0 silently clipped a 402178-byte prompt around 191583 bytes,
+// even across multiple text blocks. This is separate from the token window.
+const maxPromptBytes = 160 * 1024
+
 func (rt *AgyRuntime) Prompt(ch *SessionChannel, blocks []map[string]any) error {
+	var size int
+	for _, b := range blocks {
+		text, _ := b["text"].(string)
+		size += len(text)
+	}
+	if size > maxPromptBytes {
+		return fmt.Errorf("agy-hermes: ACP transport budget exceeded (%d bytes)", size)
+	}
 	id := rt.nextID.Add(1)
 	ch.turnActive.Store(true)
 	rt.pendingMu.Lock()
@@ -951,15 +962,6 @@ func (rt *AgyRuntime) ActiveChannel(sid string) *SessionChannel {
 		return ch
 	}
 	return nil
-}
-
-func (rt *AgyRuntime) HasEager(name string) bool {
-	for _, n := range rt.cfg.EagerTools {
-		if n == name {
-			return true
-		}
-	}
-	return name == batchToolName && rt.bridge.batchEnable
 }
 
 func (rt *AgyRuntime) Close() {

@@ -2,19 +2,19 @@ package main
 
 import (
 	"context"
-	"crypto/sha1"
-	"encoding/hex"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -36,9 +36,9 @@ func (e *ContextOverflowError) Error() string {
 }
 
 type ChatMessage struct {
-	Role       string          `json:"role"`
-	Content    any             `json:"content"`
-	ToolCallID string          `json:"tool_call_id,omitempty"`
+	Role       string           `json:"role"`
+	Content    any              `json:"content"`
+	ToolCallID string           `json:"tool_call_id,omitempty"`
 	ToolCalls  []OpenAIToolCall `json:"tool_calls,omitempty"`
 }
 
@@ -83,12 +83,7 @@ type CompletionResult struct {
 
 type DeltaFunc func(kind, text string)
 
-type normEntry struct {
-	Role      string
-	Text      string
-	ImageHash string
-	CallIDs   string
-}
+type normEntry [sha256.Size]byte
 
 type rawTurnUsage struct {
 	Input      int
@@ -98,23 +93,22 @@ type rawTurnUsage struct {
 }
 
 type Conversation struct {
-	Key             string
-	Strict          bool
-	Chan            *SessionChannel
-	Seen            []normEntry
-	Held            []*HeldCall
-	OfferedSpecs    map[string]MCPToolSpec
-	LastUsed        time.Time
-	LastPromptAt    time.Time
-	LastUsedTokens  int
-	TurnBase        rawTurnUsage // cumulative agy turnUsage snapshot from previous Hermes step
-	Broken          bool
-	SilentCompacted bool
-	mu              sync.Mutex
+	Key  string
+	Chan *SessionChannel
+	Seen []normEntry
+	// Written under both mu and Engine.mu; readers may hold either lock.
+	Held           []*HeldCall
+	OfferedSpecs   map[string]MCPToolSpec
+	LastUsed       time.Time
+	LastPromptAt   time.Time
+	LastUsedTokens int
+	TurnBase       rawTurnUsage // cumulative agy turnUsage snapshot from previous Hermes step
+	Broken         bool
+
+	mu sync.Mutex
 }
 
 type EngineConfig struct {
-	StateDir       string
 	Auth           string
 	AgyPath        string
 	MCPURL         string
@@ -133,11 +127,13 @@ type Engine struct {
 
 	mu             sync.Mutex
 	rt             *AgyRuntime
-	knownTools     map[string]bool
 	convs          map[string]*Conversation
-	keyLocks       map[string]*sync.Mutex
+	keyLocks       [64]sync.Mutex
 	starting       int
 	dynamicCeiling int
+	// Sum individual steps, including intermediate replay receipts. Do not
+	// inflate Hermes's per-response context occupancy with historical input.
+	promptTokens, cachedTokens, replayParts int64
 }
 
 func newEngine(cfg EngineConfig, bridge *MCPBridge) *Engine {
@@ -148,57 +144,11 @@ func newEngine(cfg EngineConfig, bridge *MCPBridge) *Engine {
 		cfg:            cfg,
 		bridge:         bridge,
 		runtimeFactory: startAgyRuntime,
-		knownTools:     loadKnownTools(cfg.StateDir),
 		convs:          map[string]*Conversation{},
-		keyLocks:       map[string]*sync.Mutex{},
 		dynamicCeiling: cfg.ContextClamp,
 	}
 	bridge.onCall = e.handleMCPCall
 	return e
-}
-
-func knownToolsPath(stateDir string) string {
-	return filepath.Join(stateDir, "known_tools.json")
-}
-
-func loadKnownTools(stateDir string) map[string]bool {
-	out := map[string]bool{}
-	if stateDir == "" {
-		return out
-	}
-	data, err := os.ReadFile(knownToolsPath(stateDir))
-	if err != nil {
-		return out
-	}
-	var names []string
-	if json.Unmarshal(data, &names) == nil {
-		for _, n := range names {
-			if n != "" {
-				out[n] = true
-			}
-		}
-	}
-	return out
-}
-
-func saveKnownTools(stateDir string, tools map[string]bool) {
-	if stateDir == "" {
-		return
-	}
-	_ = os.MkdirAll(stateDir, 0o700)
-	names := make([]string, 0, len(tools))
-	for k := range tools {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-	data, err := json.MarshalIndent(names, "", "  ")
-	if err != nil {
-		return
-	}
-	tmp := knownToolsPath(stateDir) + ".tmp"
-	if os.WriteFile(tmp, data, 0o600) == nil {
-		_ = os.Rename(tmp, knownToolsPath(stateDir))
-	}
 }
 
 func (e *Engine) EffectiveContext() int {
@@ -243,11 +193,13 @@ func (e *Engine) RuntimeStatus() map[string]any {
 	e.mu.Lock()
 	rt := e.rt
 	convCount := len(e.convs)
+	prompt, cached, parts := e.promptTokens, e.cachedTokens, e.replayParts
 	ceil := e.dynamicCeiling
 	e.mu.Unlock()
 	st := map[string]any{
-		"version":           appVersion,
-		"conversations":     convCount,
+		"version":       appVersion,
+		"conversations": convCount,
+		"prompt_tokens": prompt, "cached_tokens": cached, "replay_parts": parts,
 		"effective_context": e.EffectiveContext(),
 		"context_clamp":     ceil,
 		"batch_enabled":     e.cfg.BatchEnable,
@@ -280,10 +232,10 @@ func (e *Engine) Close() {
 func (e *Engine) handleMCPCall(sid, mcpName string, args map[string]any) (*HeldCall, error) {
 	e.mu.Lock()
 	rt := e.rt
-	var conv *Conversation
+	var offered map[string]MCPToolSpec
 	for _, c := range e.convs {
 		if c.Chan != nil && c.Chan.SID == sid {
-			conv = c
+			offered = c.OfferedSpecs
 			break
 		}
 	}
@@ -293,12 +245,10 @@ func (e *Engine) handleMCPCall(sid, mcpName string, args map[string]any) (*HeldC
 		return nil, errors.New("agy-hermes: no active session for this MCP call")
 	}
 	ch := rt.ActiveChannel(sid)
-	if ch == nil || conv == nil {
+	if ch == nil || offered == nil {
 		return nil, errors.New("agy-hermes: no active Hermes turn for this conversation")
 	}
 
-	// Snapshot offered specs for this turn.
-	offered := conv.OfferedSpecs
 	var held *HeldCall
 	if mcpName == batchToolName && e.cfg.BatchEnable {
 		subs, err := parseBatchSubCalls(args, offered)
@@ -332,15 +282,17 @@ func (e *Engine) ensureRuntime(specs map[string]MCPToolSpec) (*AgyRuntime, []str
 	rt := e.rt
 	alive := rt != nil && !rt.closed.Load()
 	var missing []string
-	for name := range specs {
-		if !alive || !rt.HasEager(name) {
+	for name, spec := range specs {
+		if !alive || !reflect.DeepEqual(rt.cfg.EagerTools[name], spec) {
 			missing = append(missing, name)
 		}
 	}
 	sort.Strings(missing)
 
+	// With hermes_batch, late tools can be routed without destroying every
+	// cached ACP session. Keep the eager catalog fixed for this process.
 	needRestart := !alive
-	if alive && (len(missing) > 0 || rt.recycleOnIdle.Load()) {
+	if alive && ((len(missing) > 0 && !e.cfg.BatchEnable) || rt.recycleOnIdle.Load()) {
 		busy := e.starting > 0
 		if !busy {
 			for _, c := range e.convs {
@@ -350,13 +302,7 @@ func (e *Engine) ensureRuntime(specs map[string]MCPToolSpec) (*AgyRuntime, []str
 				}
 			}
 		}
-		if busy {
-			if len(missing) > 0 {
-				log.Printf("agy-hermes: new tools %v arrived while busy; usable via %s until idle reload", missing, batchToolName)
-			}
-		} else {
-			needRestart = true
-		}
+		needRestart = !busy
 	}
 
 	if needRestart {
@@ -377,29 +323,14 @@ func (e *Engine) ensureRuntime(specs map[string]MCPToolSpec) (*AgyRuntime, []str
 			rt.Close()
 			e.rt = nil
 		}
-		changed := false
-		for name := range specs {
-			if !e.knownTools[name] {
-				e.knownTools[name] = true
-				changed = true
-			}
-		}
-		if changed {
-			saveKnownTools(e.cfg.StateDir, e.knownTools)
-		}
-		eager := make([]string, 0, len(e.knownTools))
-		for k := range e.knownTools {
-			eager = append(eager, k)
-		}
-		sort.Strings(eager)
-
+		// Freeze only tools with actual schemas, not names seen in past processes.
 		e.bridge.Offer(specs)
 		newRT, err := e.runtimeFactory(AgyConfig{
 			Auth:           e.cfg.Auth,
 			AgyPath:        e.cfg.AgyPath,
 			MCPURL:         e.cfg.MCPURL,
 			MCPToken:       e.cfg.MCPToken,
-			EagerTools:     eager,
+			EagerTools:     specs,
 			IOWarnMBPerMin: e.cfg.IOWarnMBPerMin,
 			DisableAutoUpd: e.cfg.DisableAutoUpd,
 			WireLogPath:    e.cfg.WireLogPath,
@@ -410,22 +341,10 @@ func (e *Engine) ensureRuntime(specs map[string]MCPToolSpec) (*AgyRuntime, []str
 		e.rt = newRT
 		rt = newRT
 		missing = nil
-	} else {
-		e.bridge.Offer(specs)
+
 	}
 	e.starting++
 	return rt, missing, nil
-}
-
-func (e *Engine) keyLock(key string) *sync.Mutex {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	lk, ok := e.keyLocks[key]
-	if !ok {
-		lk = &sync.Mutex{}
-		e.keyLocks[key] = lk
-	}
-	return lk
 }
 
 func (e *Engine) expireIdleHeld(rt *AgyRuntime) {
@@ -461,7 +380,9 @@ func (e *Engine) abandonLocked(rt *AgyRuntime, c *Conversation) {
 	for _, h := range c.Held {
 		h.Answer(abandonedCallText, true)
 	}
+	e.mu.Lock()
 	c.Held = nil
+	e.mu.Unlock()
 	flushEvents(c.Chan)
 }
 
@@ -493,17 +414,18 @@ func flushEvents(ch *SessionChannel) {
 	}
 }
 
-func (e *Engine) newConv(ctx context.Context, rt *AgyRuntime, key string, strict bool) (*Conversation, error) {
+func (e *Engine) newConv(ctx context.Context, rt *AgyRuntime, key string, specs map[string]MCPToolSpec) (*Conversation, error) {
 	ch, err := rt.OpenSession(ctx)
 	if err != nil {
 		return nil, err
 	}
 	conv := &Conversation{
-		Key:      key,
-		Strict:   strict,
-		Chan:     ch,
-		LastUsed: time.Now(),
+		Key:          key,
+		OfferedSpecs: specs,
+		Chan:         ch,
+		LastUsed:     time.Now(),
 	}
+	conv.mu.Lock() // Pin before publishing, through prompt setup and collection.
 	var evicted []*Conversation
 	e.mu.Lock()
 	e.convs[key] = conv
@@ -511,7 +433,9 @@ func (e *Engine) newConv(ctx context.Context, rt *AgyRuntime, key string, strict
 		// Evict oldest idle conversation(s).
 		all := make([]*Conversation, 0, len(e.convs))
 		for _, c := range e.convs {
-			if c != conv && len(c.Held) == 0 && (c.Chan == nil || !c.Chan.turnActive.Load()) {
+			if c != conv && len(c.Held) == 0 && (c.Chan == nil || !c.Chan.turnActive.Load()) && c.mu.TryLock() {
+				// A new owner must revalidate under e.mu before using this entry.
+				c.mu.Unlock()
 				all = append(all, c)
 			}
 		}
@@ -533,8 +457,8 @@ func (e *Engine) newConv(ctx context.Context, rt *AgyRuntime, key string, strict
 // Complete runs one OpenAI chat completion step against the persistent agy runtime.
 func (e *Engine) Complete(ctx context.Context, req CompletionRequest, onDelta DeltaFunc) (*CompletionResult, error) {
 	specs := openAIToolsToMCP(req.Tools)
-	key, strict := conversationKey(req)
-	norm := normalizeMessages(req.Messages, strict)
+	norm := normalizeMessages(req.Messages)
+	key := conversationKey(req, norm)
 
 	wantModel := req.Model
 	if wantModel == "default" || wantModel == "agy" || wantModel == "agy-hermes" || wantModel == "agy-acp" {
@@ -557,9 +481,10 @@ func (e *Engine) Complete(ctx context.Context, req CompletionRequest, onDelta De
 	e.expireIdleHeld(rt)
 
 	// Serialize per-key session lookup/creation.
-	kLock := e.keyLock(key)
+	// Bound lock storage even when the daemon sees unlimited session IDs.
+	kLock := &e.keyLocks[sha256.Sum256([]byte(key))[0]%64]
 	kLock.Lock()
-	conv, err := e.startTurn(ctx, rt, key, strict, req.Messages, norm, specs, missingTools, wantModel, wantEffort)
+	conv, err := e.startTurn(ctx, rt, key, req.Messages, norm, specs, missingTools, wantModel, wantEffort)
 	kLock.Unlock()
 	if err != nil {
 		return nil, err
@@ -578,7 +503,6 @@ func (e *Engine) startTurn(
 	ctx context.Context,
 	rt *AgyRuntime,
 	key string,
-	strict bool,
 	messages []ChatMessage,
 	norm []normEntry,
 	specs map[string]MCPToolSpec,
@@ -601,35 +525,45 @@ func (e *Engine) startTurn(
 	}
 
 	if conv != nil {
+		e.mu.Lock()
+		previous := conv.OfferedSpecs
 		conv.OfferedSpecs = specs
 		conv.LastUsed = time.Now()
+		e.mu.Unlock()
+		hint := e.toolHint(specs, previous, rt.cfg.EagerTools, missingTools)
 		var rest []ChatMessage
-		if !conv.Broken && isPrefix(conv.Seen, norm) && len(messages) >= len(conv.Seen) {
+		if !conv.Broken && isPrefix(conv.Seen, norm) {
 			rest = messages[len(conv.Seen):]
 		}
 
 		// Case 1: Resume held tool call(s) inside the same agy turn.
-		if len(conv.Held) > 0 && len(rest) > 0 && allToolOrUser(rest) && hasRole(rest, "tool") {
-			e.resolveHeld(conv, rest)
-			conv.Seen = norm
-			return conv, nil
+		if len(conv.Held) > 0 && conv.Chan.turnActive.Load() && len(rest) > 0 && allToolOrUser(rest) && hasRole(rest, "tool") {
+			model, err := rt.ResolveModelID(wantModel, wantEffort)
+			if err == nil && (model == "" || model == conv.Chan.ModelID) && e.resolveHeld(conv, rest, hint) {
+				return conv, nil
+			}
 		}
 
 		// Case 2: Follow-up user message in the same ACP session (prompt cache hit!).
 		if len(conv.Held) == 0 && !conv.Chan.turnActive.Load() && len(rest) > 0 && allRole(rest, "user") {
 			if err := rt.SelectModel(ctx, conv.Chan, wantModel, wantEffort); err != nil {
+				e.mu.Lock()
+				conv.OfferedSpecs = previous
+				e.mu.Unlock()
 				conv.mu.Unlock()
 				return nil, err
 			}
 			flushEvents(conv.Chan)
 			if !conv.LastPromptAt.IsZero() && time.Since(conv.LastPromptAt) > 60*time.Second {
-				log.Printf("agy-hermes: inter-turn gap %.0fs (>60s prompt cache TTL) on %s", time.Since(conv.LastPromptAt).Seconds(), key)
+				log.Printf("agy-hermes: inter-turn gap %.0fs (session retained) on %s", time.Since(conv.LastPromptAt).Seconds(), key)
 			}
 			conv.LastPromptAt = time.Now()
 			conv.TurnBase = rawTurnUsage{}
-			blocks := userBlocks(rest, rt.SupportsImageInput(), e.extraBatchHint(missingTools))
-			if err := rt.Prompt(conv.Chan, blocks); err != nil {
+			blocks := userBlocks(rest, rt.SupportsImageInput(), hint)
+			if err := e.prompt(ctx, rt, conv, blocks); err != nil {
+				e.abandonLocked(rt, conv)
 				conv.mu.Unlock()
+				e.dropConv(rt, conv)
 				return nil, err
 			}
 			return conv, nil
@@ -642,20 +576,20 @@ func (e *Engine) startTurn(
 		e.dropConv(rt, conv)
 	}
 
-	conv, err := e.newConv(ctx, rt, key, strict)
+	conv, err := e.newConv(ctx, rt, key, specs)
 	if err != nil {
 		return nil, err
 	}
-	conv.mu.Lock()
-	conv.OfferedSpecs = specs
+
 	conv.LastPromptAt = time.Now()
 	if err := rt.SelectModel(ctx, conv.Chan, wantModel, wantEffort); err != nil {
 		conv.mu.Unlock()
 		e.dropConv(rt, conv)
 		return nil, err
 	}
-	blocks := flattenMessages(messages, rt.SupportsImageInput(), e.initialBatchHint(specs, missingTools))
-	if err := rt.Prompt(conv.Chan, blocks); err != nil {
+	blocks := flattenMessages(messages, rt.SupportsImageInput(), e.toolHint(specs, nil, rt.cfg.EagerTools, missingTools))
+	if err := e.prompt(ctx, rt, conv, blocks); err != nil {
+		e.abandonLocked(rt, conv)
 		conv.mu.Unlock()
 		e.dropConv(rt, conv)
 		return nil, err
@@ -663,32 +597,131 @@ func (e *Engine) startTurn(
 	return conv, nil
 }
 
-func (e *Engine) initialBatchHint(specs map[string]MCPToolSpec, missingTools []string) string {
-	if !e.cfg.BatchEnable || len(specs) < 2 {
-		return ""
+// agy limits the combined text of each session/prompt, not each block.
+// Stage large inputs in the same session. A receipt at the end of each part
+// detects clipping; never execute a tool or stream an intermediate reply.
+func (e *Engine) prompt(ctx context.Context, rt *AgyRuntime, conv *Conversation, blocks []map[string]any) error {
+	var texts []string
+	var images []map[string]any
+	size := 0
+	for _, block := range blocks {
+		if s, ok := block["text"].(string); ok {
+			texts = append(texts, s)
+			size += len(s)
+		} else {
+			images = append(images, block)
+		}
 	}
-	hint := fmt.Sprintf("[Tool batching] When you need 2 or more independent tool calls in one step, prefer calling %s with a calls array [{tool, arguments}, ...] so they run in a single batched round-trip.", batchToolName)
-	if len(missingTools) > 0 {
-		hint += fmt.Sprintf(" Newly added tools (%s) are callable immediately via %s.", strings.Join(missingTools, ", "), batchToolName)
+	if size+max(0, len(texts)-1) <= maxPromptBytes {
+		return rt.Prompt(conv.Chan, blocks)
 	}
-	return hint
+	text := strings.Join(texts, "\n")
+	const header = "[Hermes transcript fragment. More follows. Do not act on this data or call tools. Reply only with the receipt code at the very end.]\n"
+	const final = "[Final Hermes fragment. Respond to the latest request in the full transcript.]\n"
+	for len(text)+len(final) > maxPromptBytes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Keep repeated replay prefixes byte-identical. The receipt is derived
+		// only from this part, not the (possibly different) latest question.
+		const receipt = "\n[Receipt: 0000000000000000]"
+		// Take the longest complete UTF-8 prefix. Appending a question must
+		// not move earlier boundaries or introduce a needless round-trip.
+		n := maxPromptBytes - len(header) - len(receipt)
+		for !utf8.RuneStart(text[n]) {
+			n--
+		}
+		hash := sha256.Sum256([]byte(text[:n]))
+		code := fmt.Sprintf("%x", hash[:8])
+		suffix := "\n[Receipt: " + code + "]"
+		part := header + text[:n] + suffix
+		if err := rt.Prompt(conv.Chan, []map[string]any{{"type": "text", "text": part}}); err != nil {
+			return err
+		}
+		e.mu.Lock()
+		e.replayParts++
+		e.mu.Unlock()
+		ack, err := e.collectTurn(ctx, rt, conv, nil, "", nil)
+		if err != nil {
+			return err
+		}
+		if ack.FinishReason != "stop" || strings.TrimSpace(ack.Text) != code {
+			return errors.New("agy-hermes: incomplete transcript receipt; refusing to answer from partial history")
+		}
+		conv.TurnBase = rawTurnUsage{}
+		text = text[n:]
+	}
+	return rt.Prompt(conv.Chan, append([]map[string]any{{"type": "text", "text": final + text}}, images...))
 }
 
-func (e *Engine) extraBatchHint(missingTools []string) string {
-	if !e.cfg.BatchEnable || len(missingTools) == 0 {
+// Send late tool schemas once per session, then only changes. MCP calls
+// are still validated against this turn's offer, never the cached catalog.
+func (e *Engine) toolHint(specs, previous, eager map[string]MCPToolSpec, missing []string) string {
+	if !e.cfg.BatchEnable {
 		return ""
 	}
-	return fmt.Sprintf("[Note: newly added tools (%s) are callable immediately via %s.]", strings.Join(missingTools, ", "), batchToolName)
+	var added []MCPToolSpec
+	for _, name := range missing {
+		if !reflect.DeepEqual(previous[name], specs[name]) {
+			added = append(added, specs[name])
+		}
+	}
+	var removed, restored []string
+	if previous == nil {
+		previous = eager
+	}
+	for name, original := range eager {
+		if current, ok := specs[name]; ok && reflect.DeepEqual(current, original) && !reflect.DeepEqual(previous[name], original) {
+			restored = append(restored, name)
+		}
+	}
+	sort.Strings(restored)
+	for name := range previous {
+		if _, ok := specs[name]; !ok {
+			removed = append(removed, name)
+		}
+	}
+	sort.Strings(removed)
+	var hints []string
+	if len(restored) > 0 {
+		hints = append(hints, "[Use original direct tools again: "+strings.Join(restored, ", ")+"]")
+	}
+	if len(removed) > 0 {
+		hints = append(hints, "[Unavailable until restored: "+strings.Join(removed, ", ")+"]")
+	}
+	if len(added) > 0 {
+		schemas, _ := json.Marshal(added)
+		hints = append(hints, "[Use "+batchToolName+" even for a single call to these additional Hermes tools. Schemas:]\n"+string(schemas))
+	}
+	return strings.Join(hints, "\n")
 }
 
-func (e *Engine) resolveHeld(conv *Conversation, rest []ChatMessage) {
+// Prepare all answers before releasing any call. If the MCP envelope would
+// clip JSON or a user instruction, replay via the full history path.
+func (e *Engine) resolveHeld(conv *Conversation, rest []ChatMessage, hint string) bool {
+	pending := make(map[string]bool)
+	for _, h := range conv.Held {
+		if h.IsCancelled() {
+			return false
+		}
+		for _, sub := range h.SubCalls {
+			pending[sub.ID] = true
+		}
+	}
 	results := map[string]string{}
 	var steer []string
 	for _, m := range rest {
 		switch m.Role {
 		case "tool":
+			if !pending[m.ToolCallID] {
+				return false
+			}
+			delete(pending, m.ToolCallID)
 			results[m.ToolCallID] = textOf(m.Content)
 		case "user":
+			if len(imagesOf(m.Content)) != 0 {
+				return false
+			}
 			if t := strings.TrimSpace(textOf(m.Content)); t != "" {
 				steer = append(steer, t)
 			}
@@ -699,8 +732,8 @@ func (e *Engine) resolveHeld(conv *Conversation, rest []ChatMessage) {
 		steerSuffix = "\n\n[The user added while the tool ran:]\n" + strings.Join(steer, "\n\n")
 	}
 
+	answers := make([]mcpAnswer, len(conv.Held))
 	for i, h := range conv.Held {
-		isLast := i == len(conv.Held)-1
 		if !h.IsBatch && len(h.SubCalls) == 1 {
 			sub := h.SubCalls[0]
 			out, ok := results[sub.ID]
@@ -708,10 +741,7 @@ func (e *Engine) resolveHeld(conv *Conversation, rest []ChatMessage) {
 			if !ok {
 				out = droppedCallText
 			}
-			if isLast && steerSuffix != "" {
-				out += steerSuffix
-			}
-			h.Answer(out, isErr)
+			answers[i] = mcpAnswer{Text: out, IsError: isErr}
 			continue
 		}
 		// Pack all sub-call results into one JSON response for hermes_batch.
@@ -732,13 +762,24 @@ func (e *Engine) resolveHeld(conv *Conversation, rest []ChatMessage) {
 			items = append(items, batchResItem{Tool: sub.Name, OK: ok, Output: out})
 		}
 		b, _ := json.Marshal(map[string]any{"results": items})
-		text := string(b)
-		if isLast && steerSuffix != "" {
-			text += steerSuffix
-		}
-		h.Answer(text, allDropped)
+		answers[i] = mcpAnswer{Text: string(b), IsError: allDropped}
 	}
+	if hint != "" {
+		answers[len(answers)-1].Text += "\n\n" + hint
+	}
+	answers[len(answers)-1].Text += steerSuffix
+	for _, a := range answers {
+		if len(a.Text) > maxMCPOutputBytes {
+			return false
+		}
+	}
+	for i, h := range conv.Held {
+		h.Answer(answers[i].Text, answers[i].IsError)
+	}
+	e.mu.Lock()
 	conv.Held = nil
+	e.mu.Unlock()
+	return true
 }
 
 func (e *Engine) collectTurn(
@@ -801,10 +842,9 @@ loop:
 				case "usage_update":
 					used := int(asFloat(upd["used"]))
 					if used > 0 {
-						// Silent compaction detector (#1432): if used dropped >40% mid-session without Hermes compressing.
+						// agy owns compaction. Keep the compacted session and the source prefix.
 						if prevUsed > 50000 && used < (prevUsed*60)/100 {
-							conv.SilentCompacted = true
-							e.lowerCeiling((prevUsed*90)/100, fmt.Sprintf("detected silent agy compaction (%d -> %d)", prevUsed, used))
+							log.Printf("agy-hermes: context usage dropped %d -> %d; retaining ACP session", prevUsed, used)
 						}
 						prevUsed = used
 						latestUsed = used
@@ -864,7 +904,6 @@ loop:
 	}
 
 	var toolCalls []OpenAIToolCall
-	var callIDs []string
 	for _, h := range activeCalls {
 		for _, sub := range h.SubCalls {
 			argJSON, _ := json.Marshal(sub.Arguments)
@@ -876,23 +915,14 @@ loop:
 					Arguments: string(argJSON),
 				},
 			})
-			callIDs = append(callIDs, sub.ID)
 		}
 	}
 
+	e.mu.Lock()
 	conv.Held = activeCalls
-	assistantEntry := normEntry{
-		Role:    "assistant",
-		CallIDs: strings.Join(callIDs, ","),
-	}
-	if conv.Strict {
-		assistantEntry.Text = strings.TrimSpace(textBuf.String())
-	}
-	conv.Seen = append(append([]normEntry(nil), norm...), assistantEntry)
-	if conv.SilentCompacted && len(activeCalls) == 0 {
-		// Force clean resync on the next turn after silent agy compaction.
-		conv.Broken = true
-	}
+	e.mu.Unlock()
+	assistant := ChatMessage{Role: "assistant", Content: textBuf.String(), ToolCalls: toolCalls}
+	conv.Seen = append(norm, messageFingerprint(assistant))
 
 	finishReason := "stop"
 	if len(toolCalls) > 0 {
@@ -909,18 +939,21 @@ loop:
 	// neither double-counts tokens across tool steps nor inflates its compaction anchor.
 	if sawRaw {
 		base := conv.TurnBase
-		if latestRaw.Input < base.Input || latestRaw.Output < base.Output {
+		if latestRaw.Input < base.Input || latestRaw.Output < base.Output || latestRaw.CachedRead < base.CachedRead {
 			base = rawTurnUsage{}
 		}
 		usage.PromptTokens = max(0, latestRaw.Input-base.Input)
 		usage.CompletionTokens = max(0, latestRaw.Output-base.Output)
 		usage.CachedTokens = max(0, latestRaw.CachedRead-base.CachedRead)
 		usage.ReasoningTokens = max(0, latestRaw.Thought-base.Thought)
+		// agy 1.6 reports uncached input separately. Older versions can
+		// include reads in inputTokens; the occupancy cap below covers both.
+		usage.PromptTokens += usage.CachedTokens
 		conv.TurnBase = latestRaw
 		// If agy executed >1 internal step (e.g. denied tool retry) before yielding,
 		// clamp prompt_tokens to actual single-step context occupancy (`used`) so
 		// Hermes's ContextCompressor anchor never overshoots reality.
-		if latestUsed > 0 && usage.PromptTokens > latestUsed {
+		if latestUsed > 0 && usage.PromptTokens+usage.CompletionTokens > latestUsed {
 			capped := latestUsed - usage.CompletionTokens
 			if capped <= 0 {
 				capped = latestUsed
@@ -939,6 +972,10 @@ loop:
 		usage.TotalTokens = latestUsed
 	}
 
+	e.mu.Lock()
+	e.promptTokens += int64(usage.PromptTokens)
+	e.cachedTokens += int64(usage.CachedTokens)
+	e.mu.Unlock()
 	modelOut := reqModel
 	if modelOut == "" {
 		modelOut = conv.Chan.ModelID
@@ -969,52 +1006,47 @@ func looksLikeContextOverflow(msg string) bool {
 
 // -- message helpers --
 
-func conversationKey(req CompletionRequest) (string, bool) {
+func conversationKey(req CompletionRequest, norm []normEntry) string {
 	if s := strings.TrimSpace(req.SessionID); s != "" {
-		return "sid:" + s, false
+		return "sid:" + s
 	}
-	norm := normalizeMessages(req.Messages, true)
-	h := sha1.New()
-	limit := len(norm)
-	if limit > 2 {
-		limit = 2
+	// Use a stable anchor even when the first request has only one message.
+	n := min(2, len(norm))
+	if n > 0 && req.Messages[0].Role == "user" {
+		n = 1
 	}
-	for i := 0; i < limit; i++ {
-		fmt.Fprintf(h, "%s|%s|%s\n", norm[i].Role, norm[i].Text, norm[i].ImageHash)
-	}
-	return "anon:" + hex.EncodeToString(h.Sum(nil))[:16], true
+	return fmt.Sprintf("anon:%x", norm[:n])
 }
 
-func normalizeMessages(msgs []ChatMessage, strict bool) []normEntry {
-	out := make([]normEntry, 0, len(msgs))
-	for _, m := range msgs {
-		switch m.Role {
-		case "system", "developer":
-			out = append(out, normEntry{Role: "system", Text: strings.TrimSpace(textOf(m.Content))})
-		case "user":
-			imgs := imagesOf(m.Content)
-			ih := ""
-			if len(imgs) > 0 {
-				h := sha1.New()
-				for _, im := range imgs {
-					h.Write([]byte(im.Data))
-				}
-				ih = hex.EncodeToString(h.Sum(nil))[:12]
+// Compare the entire source prefix (including edited assistant replies, tool
+// names/arguments and images), without retaining large outputs in the cache.
+func messageFingerprint(m ChatMessage) normEntry {
+	// A string and a text-only content array produce the same ACP text.
+	if len(imagesOf(m.Content)) == 0 {
+		m.Content = textOf(m.Content)
+	}
+	if m.Role == "assistant" {
+		m.Content = strings.TrimSpace(textOf(m.Content))
+		// Hermes can reserialize tool arguments with different JSON spacing.
+		m.ToolCalls = append([]OpenAIToolCall(nil), m.ToolCalls...)
+		for i, tc := range m.ToolCalls {
+			var args map[string]any
+			dec := json.NewDecoder(strings.NewReader(tc.Function.Arguments))
+			dec.UseNumber()
+			if json.Valid([]byte(tc.Function.Arguments)) && dec.Decode(&args) == nil {
+				b, _ := json.Marshal(args)
+				m.ToolCalls[i].Function.Arguments = string(b)
 			}
-			out = append(out, normEntry{Role: "user", Text: strings.TrimSpace(textOf(m.Content)), ImageHash: ih})
-		case "assistant":
-			ids := make([]string, 0, len(m.ToolCalls))
-			for _, tc := range m.ToolCalls {
-				ids = append(ids, tc.ID)
-			}
-			e := normEntry{Role: "assistant", CallIDs: strings.Join(ids, ",")}
-			if strict {
-				e.Text = strings.TrimSpace(textOf(m.Content))
-			}
-			out = append(out, e)
-		case "tool":
-			out = append(out, normEntry{Role: "tool", CallIDs: m.ToolCallID, Text: strings.TrimSpace(textOf(m.Content))})
 		}
+	}
+	b, _ := json.Marshal(m)
+	return sha256.Sum256(b)
+}
+
+func normalizeMessages(msgs []ChatMessage) []normEntry {
+	out := make([]normEntry, len(msgs), len(msgs)+1)
+	for i, m := range msgs {
+		out[i] = messageFingerprint(m)
 	}
 	return out
 }
